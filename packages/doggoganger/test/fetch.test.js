@@ -431,4 +431,74 @@ test('a request without a token is not checked', async () => {
   assert.is(res.status, 200);
 });
 
+test('with a deferred api, a keyed response is held until its key is advanced', async () => {
+  const api = buildApi({ deferred: true });
+  const url = `${BASE_URL}/ask/questions`;
+  const resA = fetch(api, url, { method: 'POST', body: { q: 'a' }, seed: 1, key: 'a' });
+  const resB = fetch(api, url, { method: 'POST', body: { q: 'b' }, seed: 2, key: 'b' });
+
+  const arrived = [];
+  resA.then(() => arrived.push('a'));
+  resB.then(() => arrived.push('b'));
+  await new Promise(resolve => setTimeout(resolve));
+  assert.equal(arrived, []);
+  assert.is(api.exhausted('a'), false);
+
+  assert.is(api.advance('b'), true);
+  await resB;
+  assert.is(api.advance('a'), true);
+  await resA;
+  assert.equal(arrived, ['b', 'a']);
+  assert.is(api.exhausted('a'), true);
+  assert.is(api.advance('a'), false);
+
+  const { data: { question_id } } = await (await resA).json();
+  assert.type(question_id, 'string');
+});
+
+test('with a deferred api, a response without a key is not held', async () => {
+  const api = buildApi({ deferred: true });
+  const res = await fetch(api, `${BASE_URL}/ask/questions`, { method: 'POST', body: { q: 'What is Miso?' }, seed: SEED });
+  const { data: { question_id } } = await res.json();
+  const { data } = await (await fetch(api, `${BASE_URL}/ask/questions/${question_id}/answer`)).json();
+  assert.is(data.answer_stage, 'fetch');
+});
+
+test('with a deferred api, each fetch of an answer takes one poll', async () => {
+  const api = buildApi({ deferred: true });
+  const question = await fetch(api, `${BASE_URL}/ask/questions`, { method: 'POST', body: { q: 'What is Miso?' }, seed: SEED });
+  const { data: { question_id } } = await question.json();
+
+  // fetches sharing a key are served in the order they were made
+  const url = `${BASE_URL}/ask/questions/${question_id}/answer`;
+  const polls = [0, 1, 2].map(() => fetch(api, url, { key: 'answer' }));
+  const stages = [];
+  for (const poll of polls) {
+    assert.is(api.exhausted('answer'), false);
+    api.advance('answer');
+    stages.push((await (await poll).json()).data.answer_stage);
+  }
+  assert.equal(stages, ['fetch', 'verify', 'generate']);
+  assert.is(api.exhausted('answer'), true);
+});
+
+test('with a deferred api, error responses are held too', async () => {
+  const api = buildApi({ deferred: true });
+  const { jwt } = await api.me();
+  api.bumpGeneration();
+
+  const expired = fetch(api, `${BASE_URL}/ask/user_history/threads`, { headers: { Authorization: `Bearer ${jwt}` }, key: 'expired' });
+  const unknown = fetch(api, `${BASE_URL}/ask/questions/unknown/answer`, { key: 'unknown' });
+  let settled = 0;
+  expired.then(() => settled++);
+  unknown.then(() => settled++);
+  await new Promise(resolve => setTimeout(resolve));
+  assert.is(settled, 0);
+
+  api.advance('expired');
+  api.advance('unknown');
+  assert.is((await expired).status, 401);
+  assert.is((await unknown).status, 404);
+});
+
 test.run();

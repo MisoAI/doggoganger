@@ -20,7 +20,36 @@ export default async function fetch(api, url, options = {}) {
   }
 }
 
-async function _fetch(api, url, { method = 'GET', headers, body, seed } = {}) {
+// With an api in deferred mode, a `key` option holds the response until that
+// key is advanced on the api. This goes for requests rejected up front too
+// (e.g. 401 on an expired token), so that every response is delivered the same
+// way.
+async function _fetch(api, url, { key, ...options } = {}) {
+  let type, result;
+  try {
+    ({ type, result } = request(api, url, { key, ...options }));
+  } catch (error) {
+    await api.hold(key);
+    throw error;
+  }
+  if (result && typeof result[Symbol.asyncIterator] === 'function') {
+    // a fetch is a single exchange: it takes one poll and leaves, so that the
+    // next advance of its key goes to the next request
+    const polls = result;
+    try {
+      result = (await polls.next()).value;
+    } finally {
+      await polls.return();
+    }
+  }
+  return new Response(JSON.stringify(responseFunction(type)(await result)), {
+    status: 200,
+  });
+}
+
+// Makes the API call the request maps to, synchronously, so that it takes
+// effect in the order requests are made.
+function request(api, url, { method = 'GET', headers, body, seed, key } = {}) {
   api.authorize(getHeader(headers, 'authorization'));
   method = method.toUpperCase();
   if (typeof body === 'string') {
@@ -55,13 +84,7 @@ async function _fetch(api, url, { method = 'GET', headers, body, seed } = {}) {
     throw new Error(`Unknown path: ${method} ${url.pathname}`);
   }
 
-  const response = responseFunction(type);
-  const result = await apiNode[name](...args, { seed });
-  const resBody = response(result);
-
-  return new Response(JSON.stringify(resBody), {
-    status: 200,
-  });
+  return { type, result: apiNode[name](...args, { seed, key }) };
 }
 
 // headers as a Headers instance or a plain object, whose keys may be in any case

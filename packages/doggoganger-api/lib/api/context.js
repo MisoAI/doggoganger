@@ -1,3 +1,4 @@
+import { Deferral } from './deferred.js';
 import { BASE_TIMESTAMP, formatDatetime } from '../utils.js';
 
 // Each event is dated a beat after the previous one, so activity generated in
@@ -10,9 +11,12 @@ const DEFAULT_INCREMENT = 5 * 1000; // milliseconds
 export class ApiContext {
 
   constructor(options = {}) {
-    this.options = options;
+    // Deferred mode is driven by the caller alone, never by the wall clock
+    this.options = options.deferred ? { ...options, detemporize: true } : options;
     this._timestamp = undefined;
     this._generation = 0;
+    // The responses held by key in deferred mode
+    this.deferral = new Deferral({ seed: options.seed });
   }
 
   // The token generation: tokens are stamped with the generation current at
