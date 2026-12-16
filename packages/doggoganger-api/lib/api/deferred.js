@@ -7,14 +7,15 @@ import { prng } from '@miso.ai/lorem';
 // neither to wait nor to race, and fully control the order responses arrive in.
 //
 // * A held promise settles on the advance of its key.
-// * A held iterator gets one poll per advance of its key.
-// * Calls sharing a key are served in the order they were made, each one until
-//   it is exhausted.
+// * A held iterator has each next() answered by one advance of its key.
+// * Calls sharing a key are served in the order they were made.
 // * A call made without a key is not held: its promise is settled already, and
 //   its iterator polls on demand.
 //
-// A request takes effect when the method is called; advancing only delivers
-// its outcome, which is a rejection if the request failed.
+// A request takes effect, and its response is made, when the request is made:
+// the call of the method, or of next() for a poll. Advancing only delivers the
+// response, which is a rejection if the request failed. A response delivered
+// late is thus as stale as it would be coming from a real server.
 
 // How advanceAny() picks: responses come back in the order their requests were
 // made, except that a request is slow now and then, and comes back as if it
@@ -31,20 +32,10 @@ export class Deferral {
   }
 
   // Delivers the next response held under the key. Returns false if there was
-  // nothing left to deliver, true otherwise.
+  // none, true otherwise.
   advance(key) {
-    const control = this._head(key);
-    if (!control) {
-      return false;
-    }
-    control.advance();
-    if (control.exhausted) {
-      this._head(key); // drops it
-    } else {
-      // a poll done: the next one is a request of its own
-      this._schedule(control);
-    }
-    return true;
+    const control = this._next(key);
+    return !!control && control.advance();
   }
 
   // Delivers one of the held responses, picked the way a real server would
@@ -56,40 +47,21 @@ export class Deferral {
   advanceAny() {
     let picked;
     for (const key of [...this._controls.keys()]) {
-      const control = this._head(key);
-      if (control && (!picked || isDueBefore(control, picked.control))) {
+      const control = this._next(key);
+      if (control && (!picked || isDueBefore(control.rank, picked.control.rank))) {
         picked = { key, control };
       }
     }
     if (!picked) {
       return undefined;
     }
-    this.advance(picked.key);
+    picked.control.advance();
     return picked.key;
   }
 
-  // The control next in line for the key, dropping the exhausted ones
-  _head(key) {
-    const controls = this._controls.get(key);
-    while (controls && controls.length && controls[0].exhausted) {
-      controls.shift();
-    }
-    if (controls && !controls.length) {
-      this._controls.delete(key);
-    }
-    return controls && controls[0];
-  }
-
-  // Ranks a request among the held ones for advanceAny(): by arrival, pushed
-  // back if it happens to be slow
-  _schedule(control) {
-    control.arrival = this._arrivals++;
-    control.due = control.arrival +
-      (this._prng.randomBool(SLOW_RATE) ? this._prng.randomInt(...SLOW_DELAY) : 0);
-  }
-
-  // Whether every response held under the key has been delivered, which is
-  // also the case of a key nothing was ever held under.
+  // Whether the calls made with the key have had all their responses
+  // delivered, which is also the case of a key no call was made with. A
+  // polling call is exhausted once its last poll is delivered.
   exhausted(key) {
     const controls = this._controls.get(key);
     return !controls || controls.every(({ exhausted }) => exhausted);
@@ -98,121 +70,144 @@ export class Deferral {
   // Runs fn right away, and returns a promise of its outcome, pending until
   // the key is advanced.
   promise(key, fn) {
-    let outcome;
-    try {
-      outcome = { value: fn() };
-    } catch (error) {
-      outcome = { error };
+    const outcome = attempt(fn);
+    if (key === undefined) {
+      return 'error' in outcome ? Promise.reject(outcome.error) : Promise.resolve(outcome.value);
     }
+    const rank = this._rank();
     let exhausted = false;
-    let advance;
-    const promise = new Promise((resolve, reject) => {
-      advance = () => {
-        if (exhausted) {
-          return false;
-        }
-        exhausted = true;
-        'error' in outcome ? reject(outcome.error) : resolve(outcome.value);
-        return true;
-      };
+    return new Promise((resolve, reject) => {
+      this._hold(key, {
+        advance: () => {
+          if (exhausted) {
+            return false;
+          }
+          exhausted = true;
+          'error' in outcome ? reject(outcome.error) : resolve(outcome.value);
+          return true;
+        },
+        get rank() {
+          return exhausted ? undefined : rank;
+        },
+        get exhausted() {
+          return exhausted;
+        },
+      });
     });
-    this._hold(key, {
-      advance,
-      get exhausted() {
-        return exhausted;
-      },
-    });
-    return promise;
   }
 
-  // Returns an async iterator of polls, each one being a call to fn made when
-  // the key is advanced. Polls released ahead of their next() are kept in
-  // order. The iteration ends after the poll isLastPoll() holds for, or a
-  // failed one.
+  // Returns an async iterator of polls. Each next() is a request: it calls fn
+  // right away, and its outcome is held until the key is advanced. The
+  // iteration ends after the poll isLastPoll() holds for, or a failed one.
   polls(key, fn, isLastPoll) {
     const held = key !== undefined;
-    const released = []; // outcomes waiting for a next()
-    const pending = [];  // next() calls waiting for an advance
-    let exhausted = false;
+    const requests = [];  // polls made, held until advanced
+    const trailing = [];  // next() calls made after the last poll, waiting for the end
+    let ended = false;     // the last poll is made
+    let exhausted = false; // and delivered
+    const done = value => ({ done: true, value });
 
-    function settle({ resolve, reject }, outcome) {
-      'error' in outcome ? reject(outcome.error) : resolve(outcome.result);
-    }
-
-    function end() {
-      exhausted = true;
-      for (const request of pending.splice(0)) {
-        request.resolve({ done: true, value: undefined });
+    const end = () => {
+      ended = exhausted = true;
+      for (const { resolve } of [...requests.splice(0), ...trailing.splice(0)]) {
+        resolve(done());
       }
-    }
+    };
 
-    function advance() {
-      if (exhausted) {
+    const advance = () => {
+      const request = requests.shift();
+      if (!request) {
         return false;
       }
-      let outcome;
-      let last = true;
-      try {
-        const value = fn();
-        last = !!isLastPoll(value);
-        outcome = { result: { done: false, value } };
-      } catch (error) {
-        outcome = { error };
-      }
-      pending.length ? settle(pending.shift(), outcome) : released.push(outcome);
+      const { outcome, last, resolve, reject } = request;
+      'error' in outcome ? reject(outcome.error) : resolve({ done: false, value: outcome.value });
       if (last) {
         end();
       }
       return true;
-    }
+    };
 
-    this._hold(key, {
-      advance,
-      get exhausted() {
-        return exhausted;
-      },
-    });
+    const request = (resolve, reject) => {
+      if (exhausted) {
+        resolve(done());
+        return;
+      }
+      if (ended) {
+        trailing.push({ resolve });
+        return;
+      }
+      const outcome = attempt(fn);
+      const last = 'error' in outcome || !!isLastPoll(outcome.value);
+      ended = last;
+      requests.push({ outcome, last, rank: held ? this._rank() : undefined, resolve, reject });
+      if (!held) {
+        advance();
+      }
+    };
+
+    if (held) {
+      this._hold(key, {
+        advance,
+        get rank() {
+          return requests.length ? requests[0].rank : undefined;
+        },
+        get exhausted() {
+          return exhausted;
+        },
+      });
+    }
 
     return {
       [Symbol.asyncIterator]() {
         return this;
       },
       next() {
-        if (!held && !released.length) {
-          advance();
-        }
-        return new Promise((resolve, reject) => {
-          if (released.length) {
-            settle({ resolve, reject }, released.shift());
-          } else if (exhausted) {
-            resolve({ done: true, value: undefined });
-          } else {
-            pending.push({ resolve, reject });
-          }
-        });
+        return new Promise(request);
       },
       // the consumer stopped iterating: nothing is left to deliver
       return(value) {
-        released.length = 0;
         end();
-        return Promise.resolve({ done: true, value });
+        return Promise.resolve(done(value));
       },
     };
   }
 
   _hold(key, control) {
-    if (key === undefined) {
-      // not held: delivered right away, or on demand for polls
-      control.advance();
-      return;
-    }
-    this._schedule(control);
     if (!this._controls.has(key)) {
       this._controls.set(key, []);
     }
     this._controls.get(key).push(control);
   }
 
+  // The first call made with the key that has a response held, dropping the
+  // exhausted ones on the way
+  _next(key) {
+    const controls = this._controls.get(key);
+    if (!controls) {
+      return undefined;
+    }
+    const remaining = controls.filter(({ exhausted }) => !exhausted);
+    remaining.length ? this._controls.set(key, remaining) : this._controls.delete(key);
+    return remaining.find(({ rank }) => rank);
+  }
+
+  // Ranks a request among the held ones for advanceAny(): by arrival, pushed
+  // back if it happens to be slow
+  _rank() {
+    const arrival = this._arrivals++;
+    const due = arrival +
+      (this._prng.randomBool(SLOW_RATE) ? this._prng.randomInt(...SLOW_DELAY) : 0);
+    return { arrival, due };
+  }
+
+}
+
+function attempt(fn) {
+  try {
+    return { value: fn() };
+  } catch (error) {
+    return { error };
+  }
 }
 
 function isDueBefore(a, b) {

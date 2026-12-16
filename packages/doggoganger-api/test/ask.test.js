@@ -122,4 +122,13 @@ test('answer throws 404 for unknown question_id', () => {
   }
 });
 
+test('speedRate applies when detemporized too', () => {
+  const ask = makeAsk();
+  const { question_id } = ask.questions(PAYLOAD, { seed: SEED, speedRate: 2 });
+  // each poll now counts for 2s: 2s → verify, 4s → generate, 6s → result
+  assert.is(ask.answer(question_id).answer_stage, 'verify');
+  assert.is(ask.answer(question_id).answer_stage, 'generate');
+  assert.is(ask.answer(question_id).answer_stage, 'result');
+});
+
 test.run();

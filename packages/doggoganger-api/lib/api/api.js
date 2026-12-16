@@ -36,9 +36,9 @@ export class Api {
   // admin: deferred mode ///
 
   // Delivers the next response held under the key: it settles the promise of
-  // a call made with that key, or releases one poll to its iterator. Calls
+  // a call made with that key, or answers a next() of its iterator. Calls
   // sharing a key are served in the order they were made. Returns false if
-  // there was nothing left to deliver, true otherwise.
+  // no response was held, true otherwise.
   advance(key) {
     return this._context.deferral.advance(key);
   }
@@ -52,7 +52,8 @@ export class Api {
     return this._context.deferral.advanceAny();
   }
 
-  // Whether every response held under the key has been delivered
+  // Whether the calls made with the key have had all their responses
+  // delivered; a polling call has once its last poll is delivered
   exhausted(key) {
     return this._context.deferral.exhausted(key);
   }

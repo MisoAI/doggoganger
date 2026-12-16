@@ -7,7 +7,7 @@ import { UserHistoryV0 } from './history-v0.js';
 const CPS = 100;
 const ITEMS_LOADING_TIME = 3; // seconds
 const QUESTION_REVISED_TIME = 3; // seconds
-const MOCK_POLLING_INTERVAL = 1; // seconds
+const MOCK_POLLING_INTERVAL = 1000; // milliseconds
 // A starting poll index far beyond any answer's completion, so an Answer
 // created with { finished: true } reports as finished on its very first poll.
 const FINISHED_INDEX = 1e6;
@@ -187,9 +187,12 @@ class Answer {
   }
 
   _elapsed() {
-    return this._options.detemporize ?
+    // Detemporized, time passes by polls rather than by the wall clock; the
+    // speed rate applies either way
+    const elapsed = this._options.detemporize ?
       this._index++ * MOCK_POLLING_INTERVAL :
-      (Date.now() - this._timestamp) * (this._options.speedRate || 1) / 1000;
+      Date.now() - this._timestamp;
+    return elapsed * (this._options.speedRate || 1) / 1000;
   }
 
   _question(elapsed) {

@@ -102,52 +102,87 @@ test('a request takes effect when made, not when its response is delivered', asy
   );
 });
 
-test('a keyed answer() gets one poll per advance', async () => {
+test('a keyed answer() has each next() answered by one advance', async () => {
   const deferredApi = makeApi();
   const { question_id } = await deferredApi.ask.questions(PAYLOAD, { seed: SEED });
   const answer = deferredApi.ask.answer(question_id, { key: 'answer' });
   assert.type(answer[Symbol.asyncIterator], 'function');
+
+  // nothing is held before a poll is requested
+  assert.is(deferredApi.advance('answer'), false);
+  assert.is(deferredApi.exhausted('answer'), false);
 
   const first = answer.next();
   const state = track(first);
   await tick();
   assert.is(state.settled, false);
 
-  deferredApi.advance('answer');
+  assert.is(deferredApi.advance('answer'), true);
   assert.equal((await first).value.answer_stage, 'fetch');
   assert.is((await first).done, false);
 
-  // polls released ahead of their next() are kept in order
+  // polls requested together are delivered in order, one per advance
+  const second = answer.next();
+  const third = answer.next();
+  const thirdState = track(third);
   deferredApi.advance('answer');
+  assert.is((await second).value.answer_stage, 'verify');
+  await tick();
+  assert.is(thirdState.settled, false);
   deferredApi.advance('answer');
-  assert.is((await answer.next()).value.answer_stage, 'verify');
-  assert.is((await answer.next()).value.answer_stage, 'generate');
+  assert.is((await third).value.answer_stage, 'generate');
   assert.is(deferredApi.exhausted('answer'), false);
 });
 
-test('an answer is exhausted once its finished poll is released', async () => {
+test('a poll delivered late is as stale as when it was requested', async () => {
+  const deferredApi = makeApi();
+  const { question_id } = await deferredApi.ask.questions(PAYLOAD, { seed: SEED });
+  const early = deferredApi.ask.answer(question_id, { key: 'early' }).next();
+  const late = deferredApi.ask.answer(question_id, { key: 'late' }).next();
+
+  deferredApi.advance('late');
+  const { value: second } = await late;
+  deferredApi.advance('early');
+  const { value: first } = await early;
+
+  assert.is(first.answer_stage, 'fetch');
+  assert.is(second.answer_stage, 'verify');
+  assert.ok(first.revision < second.revision);
+});
+
+test('an answer is exhausted once its finished poll is delivered', async () => {
   const deferredApi = makeApi();
   const { question_id } = await deferredApi.ask.questions(PAYLOAD, { seed: SEED });
   const answer = deferredApi.ask.answer(question_id, { key: 'answer' });
-  const consumed = (async () => {
-    const responses = [];
-    for await (const response of answer) {
-      responses.push(response);
-    }
-    return responses;
-  })();
 
-  let advances = 0;
+  const responses = [];
   while (!deferredApi.exhausted('answer')) {
+    const poll = answer.next();
     assert.is(deferredApi.advance('answer'), true);
-    advances++;
+    responses.push((await poll).value);
   }
   assert.is(deferredApi.advance('answer'), false);
-
-  const responses = await consumed;
-  assert.is(responses.length, advances);
   assert.is(responses.filter(({ finished }) => finished).length, 1);
   assert.is(responses[responses.length - 1].finished, true);
+  assert.is((await answer.next()).done, true);
+});
+
+test('a next() made after the last poll ends when that poll is delivered', async () => {
+  const deferredApi = makeApi();
+  const { question_id } = await deferredApi.ask.questions(PAYLOAD, { seed: SEED });
+  for await (const _ of deferredApi.ask.answer(question_id)) {}
+
+  const answer = deferredApi.ask.answer(question_id, { key: 'answer' });
+  const last = answer.next();
+  const after = answer.next();
+  const state = track(after);
+  await tick();
+  assert.is(state.settled, false);
+
+  deferredApi.advance('answer');
+  assert.is((await last).value.finished, true);
+  assert.is((await after).done, true);
+  assert.is(deferredApi.exhausted('answer'), true);
 });
 
 test('a failed request rejects once advanced', async () => {
@@ -166,10 +201,14 @@ test('a failed request rejects once advanced', async () => {
   }
 
   const answer = deferredApi.ask.answer('unknown', { key: 'answer' });
+  const poll = answer.next();
+  const pollState = track(poll);
+  await tick();
+  assert.is(pollState.settled, false);
   deferredApi.advance('answer');
   assert.is(deferredApi.exhausted('answer'), true);
   try {
-    await answer.next();
+    await poll;
     assert.unreachable();
   } catch (error) {
     assert.is(error.status, 404);
@@ -265,25 +304,23 @@ test('advanceAny() resolves the response of the key it returns', async () => {
   assert.equal([...keys].sort(), ['a', 'b', 'c']);
 });
 
-test('advanceAny() releases the polls of an answer one at a time', async () => {
+test('advanceAny() delivers the polls of an answer as they are requested', async () => {
   const deferredApi = api({ deferred: true, seed: SEED });
   const { question_id } = await deferredApi.ask.questions(PAYLOAD, { seed: SEED });
   const answer = deferredApi.ask.answer(question_id, { key: 'answer' });
 
-  assert.is(deferredApi.advanceAny(), 'answer');
-  assert.is((await answer.next()).value.answer_stage, 'fetch');
-  assert.is(deferredApi.exhausted('answer'), false);
+  // no poll requested, nothing to deliver
+  assert.is(deferredApi.advanceAny(), undefined);
 
-  let polls = 1;
-  while (deferredApi.advanceAny() === 'answer') {
-    polls++;
+  const stages = [];
+  while (!deferredApi.exhausted('answer')) {
+    const poll = answer.next();
+    assert.is(deferredApi.advanceAny(), 'answer');
+    stages.push((await poll).value.answer_stage);
   }
-  assert.is(deferredApi.exhausted('answer'), true);
-  let consumed = 1;
-  for await (const _ of answer) {
-    consumed++;
-  }
-  assert.is(consumed, polls);
+  assert.equal(stages.slice(0, 3), ['fetch', 'verify', 'generate']);
+  assert.is(stages[stages.length - 1], 'result');
+  assert.is(deferredApi.advanceAny(), undefined);
 });
 
 test('an api is not deferred unless asked', () => {
