@@ -131,4 +131,20 @@ test('speedRate applies when detemporized too', () => {
   assert.is(ask.answer(question_id).answer_stage, 'result');
 });
 
+test('revision advances by 1 on each poll, whatever the speedRate', () => {
+  const ask = makeAsk();
+  const { question_id } = ask.questions(PAYLOAD, { seed: SEED, speedRate: 3 });
+  assert.is(ask.answer(question_id).revision, 1);
+  assert.is(ask.answer(question_id).revision, 2);
+  assert.is(ask.answer(question_id).revision, 3);
+});
+
+test('revision advances by 1 on each poll on the wall clock too', () => {
+  const ask = api().ask;
+  const { question_id } = ask.questions(PAYLOAD, { seed: SEED });
+  assert.is(ask.answer(question_id).revision, 1);
+  assert.is(ask.answer(question_id).revision, 2);
+  assert.is(ask.answer(question_id).revision, 3);
+});
+
 test.run();

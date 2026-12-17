@@ -133,6 +133,7 @@ class Answer {
     // detemporized poll index and the wall-clock timestamp are pushed ahead.
     this._timestamp = Date.now() - (finished ? FINISHED_INDEX * 1000 : 0);
     this._index = finished ? FINISHED_INDEX : 1;
+    this._revision = 0;
   }
 
   get question_id() {
@@ -145,9 +146,11 @@ class Answer {
   }
 
   get() {
+    // The revision counts the polls, whatever the timing mode or speed rate
+    const revision = ++this._revision;
     const elapsed = this._elapsed();
     const question = this._question(elapsed);
-    const [answer_stage, answer, finished, revision] = this._answer(elapsed);
+    const [answer_stage, answer, finished] = this._answer(elapsed);
     const sources = this._sources(elapsed, finished);
     const related_resources = this._related_resources(elapsed, finished);
     const followup_questions = this._followup_questions(elapsed, finished);
@@ -205,14 +208,14 @@ class Answer {
     for (const stage of STAGES) {
       elapsedInStage -= stage.duration;
       if (elapsedInStage < 0) {
-        return [stage.name, stage.text, false, elapsed];
+        return [stage.name, stage.text, false];
       }
     }
     const { answer } = this._data;
     const length = Math.floor(elapsedInStage * CPS);
     const finished = length >= answer.length;
     const text = finished ? answer : answer.slice(0, length);
-    return ['result', text, finished, elapsed];
+    return ['result', text, finished];
   }
 
   _sources(elapsed, finished) {
